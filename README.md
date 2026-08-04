@@ -1,2 +1,83 @@
 # pypto-ccfusion
-PyPTO Kernels for Fusing Communication and Computation
+
+PyPTO kernels for fusing communication and computation on Ascend NPUs, plus
+`torch_npu` baselines to benchmark against.
+
+- [`torch-npu/`](torch-npu/) — benchmarks for `torch_npu`'s built-in fused
+  communication+GEMM ops (`npu_all_gather_base_mm`, `npu_mm_all_reduce_base`) which implemented by Ascend C.
+- [`pypto-l3/`](pypto-l3/) — hand-written PyPTO L3 kernels that implement the
+  same AllGather+GEMM and GEMM+AllReduce fusions directly, with
+  tile-granularity compute/communication overlap.
+
+## Layout
+
+```
+pypto-ccfusion/
+├── torch-npu/
+│   ├── allgather_mm.py    # npu_all_gather_base_mm
+│   └── mm_allreduce.py    # npu_mm_all_reduce_base
+└── pypto-l3/
+    ├── allgather_mm.py    # PyPTO tile-overlapped AllGather + GEMM kernel
+    └── mm_allreduce.py    # PyPTO tile-overlapped GEMM + AllReduce kernel
+```
+
+## `torch-npu/`
+
+These scripts benchmark `torch_npu`'s fused collective ops against the
+equivalent sequential (unfused) baseline, and report a compute-only reference
+point, a speedup, and an estimated compute/communication overlap efficiency.
+
+Requires `torch`, `torch_npu`, and an Ascend NPU environment (HCCL). Launch
+with `torchrun`:
+
+```bash
+# AllGather + MM: torch_npu.npu_all_gather_base_mm vs all_gather_into_tensor + torch.mm
+torchrun --standalone --nproc_per_node=8 torch-npu/allgather_mm.py \
+    --dtype fp16 --warmup 10 --iters 50 --rounds 5
+
+# MM + AllReduce: torch_npu.npu_mm_all_reduce_base vs torch.mm + all_reduce
+torchrun --standalone --nproc_per_node=8 torch-npu/mm_allreduce.py \
+    --m 4096 --k 4096 --n 4096 --dtype fp16 --warmup 10 --iters 50 --rounds 5
+```
+
+Each script first verifies the fused op's output against the unfused
+reference, then times: compute-only, sequential (unfused), and fused
+(pipelined). Since HCCL doesn't expose the fused ops' internal GEMM-completion
+timestamp, the pipelined phase is reported end-to-end and overlap is derived
+from the measured sequential baseline.
+
+Key flags (both scripts): `--dtype {fp16,bf16}`, `--warmup`, `--iters`,
+`--rounds`, `--seed`, `--rtol`/`--atol`. `allgather_mm.py`
+additionally supports `--comm-mode {ai_cpu,aiv}` and
+`--gather-output`/`--no-gather-output`.
+
+## `pypto-l3/`
+
+These are PyPTO programs, compiled and run on simulated or real Ascend
+devices via `pypto.ir.compile` — not launched with `torchrun`. Requires the
+`pypto` package.
+
+```bash
+# Chunked AllGather + GEMM: split each rank's shard into row tiles, publish
+# via pld.tensor.put, and run one merged AIC kernel that computes local
+# chunks first and waits on remote chunk signals for the rest.
+python pypto-l3/allgather_mm.py --platform a2a3 --device 0,1 --benchmark
+
+# Tile-overlapped GEMM + AllReduce: each rank computes a full local GEMM
+# C_i = A_i x B, then owner-based reduce-scatter + broadcast per output tile
+# so every rank ends up with sum_i(A_i x B), overlapped at tile granularity.
+python pypto-l3/mm_allreduce.py --platform a2a3 --device 0,1 --benchmark
+```
+
+Common flags: `-p/--platform {a2a3,a2a3sim,a5,a5sim}`, `-d/--device` (comma
+separated device IDs; rank count is inferred from the list length),
+`--compile-only`, `--comm-cores`, `--gemm-cores`, `--benchmark`,
+`--benchmark-rounds`, `--benchmark-warmup`, `--device-sync`.
+
+Each script validates the compiled kernel's output against a plain PyTorch
+reference (`torch.matmul`) before reporting max diff, and prints
+device/host/union timing breakdowns when `--benchmark` is passed.
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE).
