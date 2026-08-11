@@ -72,11 +72,30 @@ python pypto-l3/mm_allreduce.py --platform a2a3 --device 0,1 --benchmark
 Common flags: `-p/--platform {a2a3,a2a3sim,a5,a5sim}`, `-d/--device` (comma
 separated device IDs; rank count is inferred from the list length),
 `--compile-only`, `--comm-cores`, `--gemm-cores`, `--benchmark`,
-`--benchmark-rounds`, `--benchmark-warmup`, `--device-sync`.
+`--benchmark-rounds`, `--benchmark-warmup`.
 
 Each script validates the compiled kernel's output against a plain PyTorch
 reference (`torch.matmul`) before reporting max diff, and prints
 device/host/union timing breakdowns when `--benchmark` is passed.
+
+## Benchmark Results
+
+Pipelined end-to-end latency (μs, lower is better) across NPU counts, comparing
+the PyPTO tile-overlapped kernels (`pypto-l3/`) against the `torch_npu` fused
+baseline (`torch-npu/`) and a raw PTO-ISA implementation:
+
+| Workload | NPUs | pypto | torch-npu | pto-isa |
+|---|---|---|---|---|
+| allgather-mm | 8 | 3930 | 4370.4 | 7209.7 |
+| allgather-mm | 4 | 4340 | 4593.2 | 6032.0 |
+| allgather-mm | 2 | 4090 | 5324.9 | 7687.4 |
+| mm-allreduce | 8 | 5000 | 5215.6 | 4700.4 |
+| mm-allreduce | 4 | 4980 | 5604.8 | 4674.9 |
+| mm-allreduce | 2 | 7450 | 8406.2 | 7323.4 |
+
+PyPTO beats the `torch_npu` fused baseline in every configuration. It also
+beats `pto-isa` on `allgather-mm`, while `pto-isa` edges out PyPTO on
+`mm-allreduce`.
 
 ## License
 

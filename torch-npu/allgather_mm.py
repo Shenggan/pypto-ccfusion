@@ -9,9 +9,9 @@ reports its end-to-end completion time and derives overlap from the measured
 sequential baseline.
 
 Defaults match ``pypto-l3/allgather_mm.py``:
-  - M_local = 5120
-  - K = 6144
-  - N = 1408
+  - M = 8192 (total, split evenly across ranks)
+  - K = 8192
+  - N = 8192
 
 Run, for example:
   torchrun --standalone --nproc_per_node=8 torch-npu/allgather_mm.py \
@@ -32,9 +32,9 @@ import torch.distributed as dist
 import torch_npu
 
 
-DEFAULT_M_LOCAL = 2048
-DEFAULT_K = 4096
-DEFAULT_N = 4096
+DEFAULT_M = 8192
+DEFAULT_K = 8192
+DEFAULT_N = 8192
 
 
 @dataclass(frozen=True)
@@ -49,7 +49,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Compare fused NPU AllGather+MM with all_gather_into_tensor followed by torch.mm."
     )
-    parser.add_argument("--m-local", type=int, default=DEFAULT_M_LOCAL)
+    parser.add_argument("--m", type=int, default=DEFAULT_M, help="Total (global) M, split evenly across ranks.")
     parser.add_argument("--k", type=int, default=DEFAULT_K)
     parser.add_argument("--n", type=int, default=DEFAULT_N)
     parser.add_argument("--dtype", choices=("fp16", "bf16"), default="fp16")
@@ -67,7 +67,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--input-scale",
         type=float,
-        default=0.02,
+        default=0.1,
         help="Scale random inputs to reduce fp16 overflow and make correctness checks stable.",
     )
     parser.add_argument(
@@ -91,7 +91,7 @@ def parse_args() -> argparse.Namespace:
     )
     args = parser.parse_args()
 
-    for name in ("m_local", "k", "n", "iters", "rounds"):
+    for name in ("m", "k", "n", "iters", "rounds"):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     if args.warmup < 0:
@@ -222,22 +222,27 @@ def main() -> None:
         dist.destroy_process_group()
         raise RuntimeError("This benchmark requires WORLD_SIZE > 1")
 
+    if args.m % world_size != 0:
+        dist.destroy_process_group()
+        raise RuntimeError(f"--m={args.m} must be divisible by world_size={world_size}")
+    m_local = args.m // world_size
+
     dtype = torch.float16 if args.dtype == "fp16" else torch.bfloat16
     torch.manual_seed(args.seed + rank)
     torch_npu.npu.manual_seed(args.seed + rank)
 
     local_x = (
-        torch.randn((args.m_local, args.k), dtype=dtype, device=device)
+        torch.rand((m_local, args.k), dtype=dtype, device=device)
         .mul_(args.input_scale)
         .contiguous()
     )
     weight = (
-        torch.randn((args.k, args.n), dtype=dtype, device=device)
+        torch.rand((args.k, args.n), dtype=dtype, device=device)
         .mul_(args.input_scale)
         .contiguous()
     )
 
-    global_m = args.m_local * world_size
+    global_m = args.m
     gather_shape = (global_m, args.k)
     hcom = get_hccl_comm_name(rank)
 

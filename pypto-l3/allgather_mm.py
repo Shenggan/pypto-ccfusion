@@ -28,24 +28,30 @@ from pypto.runtime import RunConfig, benchmark as runtime_benchmark
 
 import torch
 
-MAT_K = 4096
-MAT_N = 4096
-MAT_M_LOCAL = 2048
+MAT_M = 8192
+MAT_K = 8192
+MAT_N = 8192
 
 M_TILE = 128
 K_TILE = 256
 N_TILE = 256
 L0_K_TILE = 64
-M_TILES = MAT_M_LOCAL // M_TILE
 K_TILES = MAT_K // K_TILE
 N_TILES = MAT_N // N_TILE
 
-if MAT_M_LOCAL % M_TILE != 0:
-    raise ValueError(f"MAT_M_LOCAL={MAT_M_LOCAL} must be divisible by M_TILE={M_TILE}")
+
+def mat_m_local(world_size: int) -> int:
+    if MAT_M % world_size != 0:
+        raise ValueError(f"MAT_M={MAT_M} must be divisible by world_size={world_size}")
+    local = MAT_M // world_size
+    if local % M_TILE != 0:
+        raise ValueError(f"MAT_M_LOCAL={local} must be divisible by M_TILE={M_TILE}")
+    return local
 
 
-def make_program(world_size: int, comm_cores: int, gemm_cores: int, device_sync: bool = False):
-    MAT_M = world_size * MAT_M_LOCAL
+def make_program(world_size: int, comm_cores: int, gemm_cores: int):
+    MAT_M_LOCAL = mat_m_local(world_size)
+    M_TILES = MAT_M_LOCAL // M_TILE
 
     @pl.program
     class L3AllGatherGemm:
@@ -80,34 +86,6 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int, device_sync:
             return barrier_signal
 
         @pl.function(type=pl.FunctionType.InCore)
-        def clear_signal(
-            self,
-            signal: pl.InOut[pld.DistributedTensor[[world_size, M_TILES], pl.INT32]],
-        ) -> pld.DistributedTensor[[world_size, M_TILES], pl.INT32]:
-            zero_row = pl.tile.full([1, M_TILES], dtype=pl.INT32, value=0)
-
-            for rank_idx in pl.range(world_size):
-                signal = pl.store(zero_row, [rank_idx, 0], signal)
-
-            return signal
-
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def chip_sync(
-            self,
-            input: pl.InOut[pl.Tensor[[MAT_M_LOCAL, MAT_K], pl.FP16]],
-            signal: pl.InOut[pld.DistributedTensor[[world_size, M_TILES], pl.INT32]],
-            barrier_signal: pl.InOut[pld.DistributedTensor[[world_size, 1], pl.INT32]],
-        ) -> pl.Tensor[[MAT_M_LOCAL, MAT_K], pl.FP16]:
-            with pl.manual_scope():
-                _signal, _ = pl.spmd_submit(
-                    self.clear_signal,
-                    signal,
-                    core_num=1,
-                )
-            barrier_signal = self.all_rank_barrier(barrier_signal)
-            return input
-
-        @pl.function(type=pl.FunctionType.InCore)
         def comm_local_shard(
             self,
             local_a: pl.Tensor[[MAT_M_LOCAL, MAT_K], pl.FP16],
@@ -135,48 +113,45 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int, device_sync:
 
             # Give each peer a core group; extra cores split that peer's
             # chunks cyclically so low-index chunks are published early.
-            # peer_slot is rotated by my_rank (rather than tied to the raw
-            # peer index) so that slot 0 lands on a different destination
-            # rank for every source rank -- otherwise every rank's earliest
-            # core group would target the same peer (e.g. rank 0) at once,
-            # creating a receive hotspot there.
             base_peer_cores = block_num // peer_count
             extra_peer_cores = block_num % peer_count
-            for peer_offset in pl.range(1, nranks):
-                peer = (my_rank + peer_offset) % nranks
-                peer_slot = peer_offset - 1
-                group_begin = peer_slot * base_peer_cores
-                group_size = base_peer_cores
-                if peer_slot < extra_peer_cores:
-                    group_begin = group_begin + peer_slot
-                    group_size = group_size + 1
-                else:
-                    group_begin = group_begin + extra_peer_cores
-                if block_idx >= group_begin and block_idx < group_begin + group_size:
-                    chunk_lane = block_idx - group_begin
-                    for chunk_idx in pl.range(chunk_lane, M_TILES, group_size):
-                        local_row_offset = chunk_idx * M_TILE
-                        global_row_offset = rank_row_offset + local_row_offset
-                        pld.tensor.put(
-                            gathered,
-                            peer=peer,
-                            src=local_a,
-                            dst_offsets=[global_row_offset, 0],
-                            src_offsets=[local_row_offset, 0],
-                            shape=[M_TILE, MAT_K],
-                            atomic=pld.AtomicType.None_,
-                            chunk_rows=M_TILE,
-                            chunk_cols=K_TILE,
-                            pipeline=True,
-                        )
-                        pl.system.fence()
-                        pld.system.notify(
-                            target=signal,
-                            peer=peer,
-                            offsets=[my_rank, chunk_idx],
-                            value=1,
-                            op=pld.NotifyOp.AtomicAdd,
-                        )
+            for peer in pl.range(nranks):
+                if peer != my_rank:
+                    peer_slot = peer 
+                    if peer >= my_rank:
+                        peer_slot = peer - 1
+                    group_begin = peer_slot * base_peer_cores
+                    group_size = base_peer_cores
+                    if peer_slot < extra_peer_cores:
+                        group_begin = group_begin + peer_slot
+                        group_size = group_size + 1
+                    else:
+                        group_begin = group_begin + extra_peer_cores
+                    if block_idx >= group_begin and block_idx < group_begin + group_size:
+                        chunk_lane = block_idx - group_begin
+                        for chunk_idx in pl.range(chunk_lane, M_TILES, group_size):
+                            local_row_offset = chunk_idx * M_TILE
+                            global_row_offset = rank_row_offset + local_row_offset
+                            pld.tensor.put(
+                                gathered,
+                                peer=peer,
+                                src=local_a,
+                                dst_offsets=[global_row_offset, 0],
+                                src_offsets=[local_row_offset, 0],
+                                shape=[M_TILE, MAT_K],
+                                atomic=pld.AtomicType.None_,
+                                chunk_rows=2,
+                                chunk_cols=MAT_K,
+                                pipeline=True,
+                            )
+                            pl.system.fence()
+                            pld.system.notify(
+                                target=signal,
+                                peer=peer,
+                                offsets=[my_rank, chunk_idx],
+                                value=1,
+                                op=pld.NotifyOp.AtomicAdd,
+                            )
 
             return gathered
 
@@ -197,6 +172,13 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int, device_sync:
             block_num = pl.tile.get_block_num()
 
             gemm_tasks = M_TILES * N_TILES
+            l0_tiles = K_TILE // L0_K_TILE
+
+            pl.system.sync_src(set_pipe=pl.PipeType.FIX, wait_pipe=pl.PipeType.M, event_id=1)
+            pl.system.sync_src(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=0)
+            pl.system.sync_src(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=1)
+            pl.system.sync_src(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=0)
+            pl.system.sync_src(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=1)
 
             # local chunk GEMM first, partitioned across (chunk_idx, nb) tasks.
             for task_idx in pl.range(block_idx, gemm_tasks, block_num):
@@ -205,43 +187,68 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int, device_sync:
                 local_row_offset = chunk_idx * M_TILE
                 global_row_offset = my_rank * MAT_M_LOCAL + local_row_offset
                 n0 = nb * N_TILE
-                local_acc = pl.create_tile([M_TILE, N_TILE], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+                acc = pl.create_tile([M_TILE, N_TILE], dtype=pl.FP32, target_memory=pl.Mem.Acc)
 
-                for kb in pl.pipeline(K_TILES, stage=2):
+                pl.system.sync_dst(set_pipe=pl.PipeType.FIX, wait_pipe=pl.PipeType.M, event_id=1)
+
+                mat_slot = 1
+                for kb in pl.range(0, K_TILES):
+                    mat_slot = (mat_slot + 1) % 2
                     k0 = kb * K_TILE
-                    ak_mat: pl.Tile[[M_TILE, K_TILE], pl.FP16, pl.Mem.Mat] = pl.load(
+
+                    pl.system.sync_dst(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=mat_slot)
+
+                    ak_mat: pl.Tile[[M_TILE, K_TILE], pl.FP16, pl.MemRef("ak_mat_pool", slots=2)[mat_slot], pl.Mem.Mat] = pl.load(
                         local_a,
                         [local_row_offset, k0],
                         [M_TILE, K_TILE],
                         target_memory=pl.MemorySpace.Mat,
                     )
-                    wk_mat: pl.Tile[[K_TILE, N_TILE], pl.FP16, pl.Mem.Mat] = pl.load(
+                    wk_mat: pl.Tile[[K_TILE, N_TILE], pl.FP16, pl.MemRef("wk_mat_pool", slots=2)[mat_slot], pl.Mem.Mat] = pl.load(
                         weight,
                         [k0, n0],
                         [K_TILE, N_TILE],
                         target_memory=pl.MemorySpace.Mat,
                     )
-                    for ko in pl.pipeline(0, K_TILE, L0_K_TILE, stage=2):
-                        ak_left: pl.Tile[[M_TILE, L0_K_TILE], pl.FP16, pl.Mem.Left] = pl.tile.extract(
+                    pl.system.sync_src(set_pipe=pl.PipeType.MTE2, wait_pipe=pl.PipeType.MTE1, event_id=mat_slot)
+                    pl.system.sync_dst(set_pipe=pl.PipeType.MTE2, wait_pipe=pl.PipeType.MTE1, event_id=mat_slot)
+
+                    l0_slot = 1
+                    for ko_idx in pl.range(0, l0_tiles):
+                        ko = ko_idx * L0_K_TILE
+                        l0_slot = (l0_slot + 1) % 2
+
+                        pl.system.sync_dst(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=l0_slot)
+
+                        ak_left: pl.Tile[[M_TILE, L0_K_TILE], pl.FP16, pl.MemRef("ak_left_pool", slots=2)[l0_slot], pl.Mem.Left] = pl.tile.extract(
                             ak_mat,
                             0,
                             ko,
                             [M_TILE, L0_K_TILE],
                             target_memory=pl.Mem.Left,
                         )
-                        wk_right: pl.Tile[[L0_K_TILE, N_TILE], pl.FP16, pl.Mem.Right] = pl.tile.extract(
+                        wk_right: pl.Tile[[L0_K_TILE, N_TILE], pl.FP16, pl.MemRef("wk_right_pool", slots=2)[l0_slot], pl.Mem.Right] = pl.tile.extract(
                             wk_mat,
                             ko,
                             0,
                             [L0_K_TILE, N_TILE],
                             target_memory=pl.Mem.Right,
                         )
-                        if kb == 0 and ko == 0:
-                            local_acc = pl.matmul(ak_left, wk_right)
-                        else:
-                            local_acc = pl.matmul_acc(local_acc, ak_left, wk_right)
+                        pl.system.sync_src(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.M, event_id=l0_slot)
+                        pl.system.sync_dst(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.M, event_id=l0_slot)
 
-                out = pl.store(local_acc, [global_row_offset, n0], out)
+                        if kb == 0 and ko_idx == 0:
+                            acc = pl.matmul(ak_left, wk_right)
+                        else:
+                            acc = pl.matmul_acc(acc, ak_left, wk_right)
+                        pl.system.sync_src(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=l0_slot)
+
+                    pl.system.sync_src(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=mat_slot)
+
+                pl.system.sync_src(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.FIX, event_id=0)
+                pl.system.sync_dst(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.FIX, event_id=0)
+                out = pl.store(acc, [global_row_offset, n0], out)
+                pl.system.sync_src(set_pipe=pl.PipeType.FIX, wait_pipe=pl.PipeType.M, event_id=1)
 
             # remote chunk GEMMs: wait on the M-only signal cell, then compute the
             # assigned remote (chunk_idx, nb) tile.
@@ -261,43 +268,74 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int, device_sync:
                             cmp=pld.WaitCmp.Ge,
                         )
 
-                        remote_acc = pl.create_tile([M_TILE, N_TILE], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+                        acc = pl.create_tile([M_TILE, N_TILE], dtype=pl.FP32, target_memory=pl.Mem.Acc)
 
-                        for kb in pl.pipeline(K_TILES, stage=2):
+                        pl.system.sync_dst(set_pipe=pl.PipeType.FIX, wait_pipe=pl.PipeType.M, event_id=1)
+
+                        mat_slot = 1
+                        for kb in pl.range(0, K_TILES):
+                            mat_slot = (mat_slot + 1) % 2
                             k0 = kb * K_TILE
-                            ak_mat: pl.Tile[[M_TILE, K_TILE], pl.FP16, pl.Mem.Mat] = pl.load(
+
+                            pl.system.sync_dst(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=mat_slot)
+
+                            ak_mat: pl.Tile[[M_TILE, K_TILE], pl.FP16, pl.MemRef("ak_mat_pool", slots=2)[mat_slot], pl.Mem.Mat] = pl.load(
                                 gathered,
                                 [remote_global_row_offset, k0],
                                 [M_TILE, K_TILE],
                                 target_memory=pl.MemorySpace.Mat,
                             )
-                            wk_mat: pl.Tile[[K_TILE, N_TILE], pl.FP16, pl.Mem.Mat] = pl.load(
+                            wk_mat: pl.Tile[[K_TILE, N_TILE], pl.FP16, pl.MemRef("wk_mat_pool", slots=2)[mat_slot], pl.Mem.Mat] = pl.load(
                                 weight,
                                 [k0, n0],
                                 [K_TILE, N_TILE],
                                 target_memory=pl.MemorySpace.Mat,
                             )
-                            for ko in pl.pipeline(0, K_TILE, L0_K_TILE, stage=2):
-                                ak_left: pl.Tile[[M_TILE, L0_K_TILE], pl.FP16, pl.Mem.Left] = pl.tile.extract(
+                            pl.system.sync_src(set_pipe=pl.PipeType.MTE2, wait_pipe=pl.PipeType.MTE1, event_id=mat_slot)
+                            pl.system.sync_dst(set_pipe=pl.PipeType.MTE2, wait_pipe=pl.PipeType.MTE1, event_id=mat_slot)
+
+                            l0_slot = 1
+                            for ko_idx in pl.range(0, l0_tiles):
+                                ko = ko_idx * L0_K_TILE
+                                l0_slot = (l0_slot + 1) % 2
+
+                                pl.system.sync_dst(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=l0_slot)
+
+                                ak_left: pl.Tile[[M_TILE, L0_K_TILE], pl.FP16, pl.MemRef("ak_left_pool", slots=2)[l0_slot], pl.Mem.Left] = pl.tile.extract(
                                     ak_mat,
                                     0,
                                     ko,
                                     [M_TILE, L0_K_TILE],
                                     target_memory=pl.Mem.Left,
                                 )
-                                wk_right: pl.Tile[[L0_K_TILE, N_TILE], pl.FP16, pl.Mem.Right] = pl.tile.extract(
+                                wk_right: pl.Tile[[L0_K_TILE, N_TILE], pl.FP16, pl.MemRef("wk_right_pool", slots=2)[l0_slot], pl.Mem.Right] = pl.tile.extract(
                                     wk_mat,
                                     ko,
                                     0,
                                     [L0_K_TILE, N_TILE],
                                     target_memory=pl.Mem.Right,
                                 )
-                                if kb == 0 and ko == 0:
-                                    remote_acc = pl.matmul(ak_left, wk_right)
-                                else:
-                                    remote_acc = pl.matmul_acc(remote_acc, ak_left, wk_right)
+                                pl.system.sync_src(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.M, event_id=l0_slot)
+                                pl.system.sync_dst(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.M, event_id=l0_slot)
 
-                        out = pl.store(remote_acc, [remote_global_row_offset, n0], out)
+                                if kb == 0 and ko_idx == 0:
+                                    acc = pl.matmul(ak_left, wk_right)
+                                else:
+                                    acc = pl.matmul_acc(acc, ak_left, wk_right)
+                                pl.system.sync_src(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=l0_slot)
+
+                            pl.system.sync_src(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=mat_slot)
+
+                        pl.system.sync_src(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.FIX, event_id=0)
+                        pl.system.sync_dst(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.FIX, event_id=0)
+                        out = pl.store(acc, [remote_global_row_offset, n0], out)
+                        pl.system.sync_src(set_pipe=pl.PipeType.FIX, wait_pipe=pl.PipeType.M, event_id=1)
+
+            pl.system.sync_dst(set_pipe=pl.PipeType.FIX, wait_pipe=pl.PipeType.M, event_id=1)
+            pl.system.sync_dst(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=0)
+            pl.system.sync_dst(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=1)
+            pl.system.sync_dst(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=0)
+            pl.system.sync_dst(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=1)
 
             return out
 
@@ -360,9 +398,10 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int, device_sync:
 def build_inputs(world_size: int) -> tuple[torch.Tensor, torch.Tensor]:
     torch.manual_seed(0)
 
+    mat_m_local_size = mat_m_local(world_size)
     rank_inputs = []
     for _rank in range(world_size):
-        shard = torch.randn((MAT_M_LOCAL, MAT_K), dtype=torch.float32) * 0.1
+        shard = torch.randn((mat_m_local_size, MAT_K), dtype=torch.float32) * 0.1
         rank_inputs.append(shard.to(torch.float16))
 
     weight = (torch.randn((MAT_K, MAT_N), dtype=torch.float32) * 0.1).to(torch.float16)
@@ -371,7 +410,7 @@ def build_inputs(world_size: int) -> tuple[torch.Tensor, torch.Tensor]:
 
 def expected_outputs(inputs: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     world_size = inputs.shape[0]
-    gathered = inputs.reshape(world_size * MAT_M_LOCAL, MAT_K).to(torch.float32)
+    gathered = inputs.reshape(world_size * mat_m_local(world_size), MAT_K).to(torch.float32)
     expected = torch.matmul(gathered, weight.to(torch.float32))
     return expected.unsqueeze(0).expand(world_size, -1, -1).contiguous()
 
@@ -416,12 +455,6 @@ def main() -> int:
         help="SPMD cores for gemm_from_gathered",
     )
     parser.add_argument("--enable-l2-swimlane", action="store_true", default=False)
-    parser.add_argument(
-        "--device-sync",
-        action="store_true",
-        default=False,
-        help="dispatch an untimed all-rank barrier before each measured chip_orch launch",
-    )
     parser.add_argument("--benchmark", action="store_true", default=False)
     parser.add_argument(
         "--benchmark-rounds",
@@ -450,19 +483,20 @@ def main() -> int:
     if args.benchmark_warmup < 0:
         parser.error(f"--benchmark-warmup must be >= 0, got {args.benchmark_warmup}")
 
-    if args.comm_cores > M_TILES:
+    m_tiles = mat_m_local(world_size) // M_TILE
+    if args.comm_cores > m_tiles:
         print(
-            f"warning: --comm-cores={args.comm_cores} > M_TILES={M_TILES}; "
+            f"warning: --comm-cores={args.comm_cores} > M_TILES={m_tiles}; "
             "extra comm cores will be idle",
         )
-    gemm_tasks = M_TILES * N_TILES
+    gemm_tasks = m_tiles * N_TILES
     if args.gemm_cores > gemm_tasks:
         print(
             f"warning: --gemm-cores={args.gemm_cores} > gemm_tasks={gemm_tasks}; "
             "extra gemm cores will be idle",
         )
 
-    program = make_program(world_size, args.comm_cores, args.gemm_cores, args.device_sync)
+    program = make_program(world_size, args.comm_cores, args.gemm_cores)
     compiled = ir.compile(
         program,
         platform=args.platform,
@@ -475,7 +509,6 @@ def main() -> int:
     if args.compile_only:
         return 0
 
-    MAT_M = world_size * MAT_M_LOCAL
     inputs, weight = build_inputs(world_size)
     outputs = torch.zeros((world_size, MAT_M, MAT_N), dtype=torch.float32)
     if args.benchmark:
@@ -494,9 +527,9 @@ def main() -> int:
 
     print(f"max diff vs torch reference: {max_diff:.6f}")
 
-    # if not passed:
-    #     print("chunked TPUT allgather GEMM mismatch")
-    #     return 1
+    if not passed:
+        print("chunked TPUT allgather GEMM mismatch")
+        return 1
 
     print("chunked TPUT allgather GEMM passed")
 
@@ -519,16 +552,6 @@ def main() -> int:
         )
 
         device_us = stats.device_wall_us
-        if args.device_sync:
-            # slot 0 is the untimed chip_sync barrier dispatch, slot 1 is chip_orch
-            # (the timed business dispatch) -- see the per-rank dispatch order wired
-            # up in host_orch when --device-sync is set.
-            body_us_by_rank = { pid: vals for (pid, slot), vals in stats.per_dispatch("device").items() if slot == 2}
-            print(body_us_by_rank)
-            if body_us_by_rank:
-                device_us = [max(v[k] for v in body_us_by_rank.values()) for k in range(stats.rounds)]
-            print("benchmark note: device_wall_us excludes the untimed chip_sync barrier dispatch")
-
         print(f"benchmark device_wall_us: {summarize_us(device_us)}")
 
         host_round_us = stats.per_round("host")
