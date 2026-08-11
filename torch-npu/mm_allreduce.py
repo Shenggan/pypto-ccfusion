@@ -176,12 +176,12 @@ def main() -> None:
     torch_npu.npu.manual_seed(args.seed + rank)
 
     x1 = (
-        torch.randn((args.m, args.k), dtype=dtype, device=device)
+        torch.rand((args.m, args.k), dtype=dtype, device=device)
         .mul_(args.input_scale)
         .contiguous()
     )
     x2 = (
-        torch.randn((args.k, args.n), dtype=dtype, device=device)
+        torch.rand((args.k, args.n), dtype=dtype, device=device)
         .mul_(args.input_scale)
         .contiguous()
     )

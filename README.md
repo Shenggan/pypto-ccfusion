@@ -4,21 +4,24 @@ PyPTO kernels for fusing communication and computation on Ascend NPUs, plus
 `torch_npu` baselines to benchmark against.
 
 - [`torch-npu/`](torch-npu/) — benchmarks for `torch_npu`'s built-in fused
-  communication+GEMM ops (`npu_all_gather_base_mm`, `npu_mm_all_reduce_base`) which implemented by Ascend C.
+  communication+GEMM ops (`npu_all_gather_base_mm`, `npu_mm_all_reduce_base`,
+  `npu_mm_reduce_scatter_base`) which implemented by Ascend C.
 - [`pypto-l3/`](pypto-l3/) — hand-written PyPTO L3 kernels that implement the
-  same AllGather+GEMM and GEMM+AllReduce fusions directly, with
-  tile-granularity compute/communication overlap.
+  same AllGather+GEMM, GEMM+AllReduce, and GEMM+ReduceScatter fusions
+  directly, with tile-granularity compute/communication overlap.
 
 ## Layout
 
 ```
 pypto-ccfusion/
 ├── torch-npu/
-│   ├── allgather_mm.py    # npu_all_gather_base_mm
-│   └── mm_allreduce.py    # npu_mm_all_reduce_base
+│   ├── allgather_mm.py      # npu_all_gather_base_mm
+│   ├── mm_allreduce.py      # npu_mm_all_reduce_base
+│   └── mm_reducescatter.py  # npu_mm_reduce_scatter_base
 └── pypto-l3/
-    ├── allgather_mm.py    # PyPTO tile-overlapped AllGather + GEMM kernel
-    └── mm_allreduce.py    # PyPTO tile-overlapped GEMM + AllReduce kernel
+    ├── allgather_mm.py      # PyPTO tile-overlapped AllGather + GEMM kernel
+    ├── mm_allreduce.py      # PyPTO tile-overlapped GEMM + AllReduce kernel
+    └── mm_reducescatter.py  # PyPTO tile-overlapped GEMM + ReduceScatter kernel
 ```
 
 ## `torch-npu/`
@@ -38,6 +41,10 @@ torchrun --standalone --nproc_per_node=8 torch-npu/allgather_mm.py \
 # MM + AllReduce: torch_npu.npu_mm_all_reduce_base vs torch.mm + all_reduce
 torchrun --standalone --nproc_per_node=8 torch-npu/mm_allreduce.py \
     --m 4096 --k 4096 --n 4096 --dtype fp16 --warmup 10 --iters 50 --rounds 5
+
+# MM + ReduceScatter: torch_npu.npu_mm_reduce_scatter_base vs torch.mm + reduce_scatter
+torchrun --standalone --nproc_per_node=8 torch-npu/mm_reducescatter.py \
+    --m 8192 --k 8192 --n 8192 --dtype fp16 --warmup 10 --iters 50 --rounds 5
 ```
 
 Each script first verifies the fused op's output against the unfused
@@ -46,7 +53,7 @@ reference, then times: compute-only, sequential (unfused), and fused
 timestamp, the pipelined phase is reported end-to-end and overlap is derived
 from the measured sequential baseline.
 
-Key flags (both scripts): `--dtype {fp16,bf16}`, `--warmup`, `--iters`,
+Key flags (all three scripts): `--dtype {fp16,bf16}`, `--warmup`, `--iters`,
 `--rounds`, `--seed`, `--rtol`/`--atol`. `allgather_mm.py`
 additionally supports `--comm-mode {ai_cpu,aiv}` and
 `--gather-output`/`--no-gather-output`.
@@ -67,6 +74,12 @@ python pypto-l3/allgather_mm.py --platform a2a3 --device 0,1 --benchmark
 # C_i = A_i x B, then owner-based reduce-scatter + broadcast per output tile
 # so every rank ends up with sum_i(A_i x B), overlapped at tile granularity.
 python pypto-l3/mm_allreduce.py --platform a2a3 --device 0,1 --benchmark
+
+# Tile-overlapped GEMM + ReduceScatter: same as mm_allreduce.py, but each
+# rank's output tile only goes to its contiguous M-row owner, and there's no
+# broadcast back -- each rank ends up with just its own row-block of
+# sum_i(A_i x B), overlapped at tile granularity.
+python pypto-l3/mm_reducescatter.py --platform a2a3 --device 0,1 --benchmark
 ```
 
 Common flags: `-p/--platform {a2a3,a2a3sim,a5,a5sim}`, `-d/--device` (comma
@@ -92,6 +105,9 @@ baseline (`torch-npu/`) and a raw PTO-ISA implementation:
 | mm-allreduce | 8 | 5000 | 5215.6 | 4700.4 |
 | mm-allreduce | 4 | 4980 | 5604.8 | 4674.9 |
 | mm-allreduce | 2 | 7450 | 8406.2 | 7323.4 |
+| mm-reducescatter | 8 | 4710 | 4689.3 | / |
+| mm-reducescatter | 4 | 4650 | 5146.7 | / |
+| mm-reducescatter | 2 | 4700 | 5071.4 | / |
 
 PyPTO beats the `torch_npu` fused baseline in every configuration. It also
 beats `pto-isa` on `allgather-mm`, while `pto-isa` edges out PyPTO on
