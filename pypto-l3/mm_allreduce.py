@@ -451,6 +451,7 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                     gemm_output,
                     compute_done,
                     core_num=gemm_cores,
+                    timing_slot=0,
                     deps=[bar_tid],
                 )
                 out, _ = pl.spmd_submit(
@@ -462,6 +463,7 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                     ag_done,
                     out,
                     core_num=comm_cores,
+                    timing_slot=0,
                     deps=[bar_tid],
                 )
 
@@ -511,10 +513,10 @@ def build_inputs(world_size: int) -> tuple[torch.Tensor, torch.Tensor]:
 
     rank_inputs = []
     for _rank in range(world_size):
-        local_a = torch.ones((MAT_M, MAT_K), dtype=torch.float32) * 0.1
+        local_a = torch.rand((MAT_M, MAT_K), dtype=torch.float32) * 0.1
         rank_inputs.append(local_a.to(torch.float16))
 
-    weight = (torch.ones((MAT_K, MAT_N), dtype=torch.float32) * 0.1).to(torch.float16)
+    weight = (torch.rand((MAT_K, MAT_N), dtype=torch.float32) * 0.1).to(torch.float16)
     return torch.stack(rank_inputs), weight
 
 
@@ -532,6 +534,29 @@ def summarize_us(samples: list[float]) -> str:
         f"min={min(samples):.1f} median={statistics.median(samples):.1f} "
         f"mean={statistics.fmean(samples):.1f} max={max(samples):.1f} stdev={stdev:.1f}"
     )
+
+
+def task_timing_slot_per_round_us(stats, slot: int) -> list[float]:
+    """Return the slowest rank's tagged device interval for each L3 round."""
+    span_name = f"simpler_run.runner_run.device_wall.task_slot_{slot}"
+
+    def invocation_us(invocation) -> float | None:
+        span = invocation.by_name().get(span_name)
+        return span.dur_us if span is not None else None
+
+    if stats.rounds_dispatches:
+        per_round = []
+        for ranks in stats.rounds_dispatches:
+            rank_us = []
+            for dispatches in ranks.values():
+                samples = [sample for invocation in dispatches if (sample := invocation_us(invocation)) is not None]
+                if samples:
+                    rank_us.append(max(samples))
+            if rank_us:
+                per_round.append(max(rank_us))
+        return per_round
+
+    return [sample for invocation in stats.invocations if (sample := invocation_us(invocation)) is not None]
 
 
 def main() -> int:
@@ -628,8 +653,6 @@ def main() -> int:
     )
     compiled(inputs, weight, outputs, config=run_config)
 
-    print(outputs)
-
     expected = expected_outputs(inputs, weight).to(torch.float16)
     max_diff = (outputs - expected).abs().max().item()
     passed = torch.allclose(outputs, expected, rtol=1e-2, atol=1e-2)
@@ -658,8 +681,8 @@ def main() -> int:
 
         print(f"benchmark rounds={stats.rounds} warmup={stats.warmup}")
 
-        device_us = stats.device_wall_us
-        print(f"benchmark device_wall_us: {summarize_us(device_us)}")
+        device_us = task_timing_slot_per_round_us(stats, 0)
+        print(f"benchmark measured_device_us (task_slot_0): {summarize_us(device_us)}")
 
         host_round_us = stats.per_round("host")
         if host_round_us:
@@ -668,6 +691,9 @@ def main() -> int:
         union_round_us = stats.per_round("union")
         if union_round_us:
             print(f"benchmark union_round_us: {summarize_us(union_round_us)}")
+
+        if not device_us:
+            print("benchmark note: task timing span is unavailable; fall back to host/union timing")
 
     return 0
 

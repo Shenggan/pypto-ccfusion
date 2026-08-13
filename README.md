@@ -74,22 +74,22 @@ devices via `pypto.ir.compile` — not launched with `torchrun`. Requires the
 # Chunked AllGather + GEMM: split each rank's shard into row tiles, publish
 # via pld.tensor.put, and run one merged AIC kernel that computes local
 # chunks first and waits on remote chunk signals for the rest.
-python pypto-l3/allgather_mm.py --platform a2a3 --device 0,1
+python pypto-l3/allgather_mm.py --platform a2a3 --device 0,1 --benchmark
 
 # Tile-overlapped GEMM + AllReduce: each rank computes a full local GEMM
 # C_i = A_i x B, then owner-based reduce-scatter + broadcast per output tile
 # so every rank ends up with sum_i(A_i x B), overlapped at tile granularity.
-python pypto-l3/mm_allreduce.py --platform a2a3 --device 0,1
+python pypto-l3/mm_allreduce.py --platform a2a3 --device 0,1 --benchmark
 
 # Tile-overlapped GEMM + ReduceScatter: same as mm_allreduce.py, but each
 # rank's output tile only goes to its contiguous M-row owner, and there's no
 # broadcast back -- each rank ends up with just its own row-block of
 # sum_i(A_i x B), overlapped at tile granularity.
-python pypto-l3/mm_reducescatter.py --platform a2a3 --device 0,1
+python pypto-l3/mm_reducescatter.py --platform a2a3 --device 0,1 --benchmark
 
 # Tile-pipelined AllToAllV dispatch + grouped GEMM + output compaction.
 python pypto-l3/alltoallv_gmm.py --platform a2a3 --device 0,1 \
-    --dispatch-cores 4 --gemm-cores 24 --compact-cores 4
+    --dispatch-cores 4 --gemm-cores 24 --compact-cores 4 --benchmark
 ```
 
 Common flags: `-p/--platform {a2a3,a2a3sim,a5,a5sim}`, `-d/--device` (comma

@@ -39,6 +39,11 @@ L0_K_TILE = 64
 K_TILES = MAT_K // K_TILE
 N_TILES = MAT_N // N_TILE
 
+# Slot 0 brackets the measured L3 work: the runtime reports the interval from
+# the first tagged task dispatch to the final tagged task completion as
+# ``*.runner_run.device_wall.task_slot_0``.  ``timing_slot`` intentionally
+# requires an integer literal, so use ``0`` directly at each submit site.
+
 
 def mat_m_local(world_size: int) -> int:
     if MAT_M % world_size != 0:
@@ -162,8 +167,8 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
             gathered: pl.InOut[pld.DistributedTensor[[MAT_M, MAT_K], pl.FP16]],
             signal: pl.InOut[pld.DistributedTensor[[world_size, M_TILES], pl.INT32]],
             weight: pl.Tensor[[MAT_K, MAT_N], pl.FP16],
-            out: pl.Out[pl.Tensor[[MAT_M, MAT_N], pl.FP32]],
-        ) -> pl.Tensor[[MAT_M, MAT_N], pl.FP32]:
+            out: pl.Out[pl.Tensor[[MAT_M, MAT_N], pl.FP16]],
+        ) -> pl.Tensor[[MAT_M, MAT_N], pl.FP16]:
             ctx = pld.get_comm_ctx(gathered)
             my_rank = pld.rank(ctx)
             nranks = pld.nranks(ctx)
@@ -344,11 +349,11 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
             self,
             local_a: pl.Tensor[[MAT_M_LOCAL, MAT_K], pl.FP16],
             weight: pl.Tensor[[MAT_K, MAT_N], pl.FP16],
-            out: pl.Out[pl.Tensor[[MAT_M, MAT_N], pl.FP32]],
+            out: pl.Out[pl.Tensor[[MAT_M, MAT_N], pl.FP16]],
             gathered: pl.InOut[pld.DistributedTensor[[MAT_M, MAT_K], pl.FP16]],
             barrier_signal: pl.InOut[pld.DistributedTensor[[world_size, 1], pl.INT32]],
             signal: pl.InOut[pld.DistributedTensor[[world_size, M_TILES], pl.INT32]],
-        ) -> pl.Tensor[[MAT_M, MAT_N], pl.FP32]:
+        ) -> pl.Tensor[[MAT_M, MAT_N], pl.FP16]:
 
             with pl.manual_scope():
                 barrier_signal, barrier_tid = pl.submit(self.all_rank_barrier, barrier_signal)
@@ -358,6 +363,7 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                     gathered,
                     signal,
                     core_num=comm_cores,
+                    timing_slot=0,
                     deps=[barrier_tid],
                 )
                 out, _ = pl.spmd_submit(
@@ -368,6 +374,7 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                     weight,
                     out,
                     core_num=gemm_cores,
+                    timing_slot=0,
                     deps=[barrier_tid],
                 )
 
@@ -378,8 +385,8 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
             self,
             inputs: pl.Tensor[[world_size, MAT_M_LOCAL, MAT_K], pl.FP16],
             weight: pl.Tensor[[MAT_K, MAT_N], pl.FP16],
-            outputs: pl.Out[pl.Tensor[[world_size, MAT_M, MAT_N], pl.FP32]],
-        ) -> pl.Tensor[[world_size, MAT_M, MAT_N], pl.FP32]:
+            outputs: pl.Out[pl.Tensor[[world_size, MAT_M, MAT_N], pl.FP16]],
+        ) -> pl.Tensor[[world_size, MAT_M, MAT_N], pl.FP16]:
             gathered_buf = pld.alloc_window_buffer([MAT_M, MAT_K], dtype=pl.FP16)
             signal_buf = pld.alloc_window_buffer([world_size, M_TILES], dtype=pl.INT32)
             barrier_signal_buf = pld.alloc_window_buffer([world_size, 1], dtype=pl.INT32)
@@ -423,6 +430,29 @@ def summarize_us(samples: list[float]) -> str:
         f"min={min(samples):.1f} median={statistics.median(samples):.1f} "
         f"mean={statistics.fmean(samples):.1f} max={max(samples):.1f} stdev={stdev:.1f}"
     )
+
+
+def task_timing_slot_per_round_us(stats, slot: int) -> list[float]:
+    """Return the slowest rank's tagged device interval for each L3 round."""
+    span_name = f"simpler_run.runner_run.device_wall.task_slot_{slot}"
+
+    def invocation_us(invocation) -> float | None:
+        span = invocation.by_name().get(span_name)
+        return span.dur_us if span is not None else None
+
+    if stats.rounds_dispatches:
+        per_round = []
+        for ranks in stats.rounds_dispatches:
+            rank_us = []
+            for dispatches in ranks.values():
+                samples = [sample for invocation in dispatches if (sample := invocation_us(invocation)) is not None]
+                if samples:
+                    rank_us.append(max(samples))
+            if rank_us:
+                per_round.append(max(rank_us))
+        return per_round
+
+    return [sample for invocation in stats.invocations if (sample := invocation_us(invocation)) is not None]
 
 
 def main() -> int:
@@ -510,7 +540,7 @@ def main() -> int:
         return 0
 
     inputs, weight = build_inputs(world_size)
-    outputs = torch.zeros((world_size, MAT_M, MAT_N), dtype=torch.float32)
+    outputs = torch.zeros((world_size, MAT_M, MAT_N), dtype=torch.float16)
     if args.benchmark:
         inputs.share_memory_()
         weight.share_memory_()
@@ -521,7 +551,7 @@ def main() -> int:
     )
     compiled(inputs, weight, outputs, config=run_config)
 
-    expected = expected_outputs(inputs, weight)
+    expected = expected_outputs(inputs, weight).to(torch.float16)
     max_diff = (outputs - expected).abs().max().item()
     passed = torch.allclose(outputs, expected, rtol=1e-2, atol=1e-2)
 
@@ -542,6 +572,8 @@ def main() -> int:
                 rounds=args.benchmark_rounds,
                 warmup=args.benchmark_warmup,
                 config=run_config,
+                persistent=True,
+                reset_persistent_windows=True,
             )
         except RuntimeError as exc:
             print(f"benchmark unavailable: {exc}")
@@ -551,8 +583,11 @@ def main() -> int:
             f"benchmark rounds={stats.rounds} warmup={stats.warmup}"
         )
 
-        device_us = stats.device_wall_us
-        print(f"benchmark device_wall_us: {summarize_us(device_us)}")
+        device_us = task_timing_slot_per_round_us(stats, 0)
+        print(
+            f"benchmark allgather_gemm_device_us "
+            f"(task_slot_0): {summarize_us(device_us)}"
+        )
 
         host_round_us = stats.per_round("host")
         if host_round_us:
@@ -562,9 +597,9 @@ def main() -> int:
         if union_round_us:
             print(f"benchmark union_round_us: {summarize_us(union_round_us)}")
 
-        if stats.all_zero_device:
+        if not device_us:
             print(
-                "benchmark note: device_wall_us is all zero; on *sim platforms or non-STRACE runtimes, "
+                "benchmark note: task timing span is unavailable; on *sim platforms or non-STRACE runtimes, "
                 "fall back to host/union timing"
             )
 

@@ -366,6 +366,7 @@ def make_program(
                     recv_x,
                     recv_tile_done,
                     core_num=dispatch_cores,
+                    timing_slot=0,
                     deps=[barrier_tid],
                 )
                 _gmm_staging, _ = pl.spmd_submit(
@@ -377,6 +378,7 @@ def make_program(
                     tile_done,
                     recv_tile_done,
                     core_num=gemm_cores,
+                    timing_slot=0,
                     deps=[barrier_tid],
                 )
                 gmm_y, _ = pl.spmd_submit(
@@ -386,6 +388,7 @@ def make_program(
                     tile_done,
                     gmm_y,
                     core_num=compact_cores,
+                    timing_slot=0,
                     deps=[barrier_tid],
                 )
             return gmm_y, permute_out, recv_counts
@@ -570,6 +573,29 @@ def summarize_us(samples: list[float]) -> str:
     )
 
 
+def task_timing_slot_per_round_us(stats, slot: int) -> list[float]:
+    """Return the slowest rank's tagged device interval for each L3 round."""
+    span_name = f"simpler_run.runner_run.device_wall.task_slot_{slot}"
+
+    def invocation_us(invocation) -> float | None:
+        span = invocation.by_name().get(span_name)
+        return span.dur_us if span is not None else None
+
+    if stats.rounds_dispatches:
+        per_round = []
+        for ranks in stats.rounds_dispatches:
+            rank_us = []
+            for dispatches in ranks.values():
+                samples = [sample for invocation in dispatches if (sample := invocation_us(invocation)) is not None]
+                if samples:
+                    rank_us.append(max(samples))
+            if rank_us:
+                per_round.append(max(rank_us))
+        return per_round
+
+    return [sample for invocation in stats.invocations if (sample := invocation_us(invocation)) is not None]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run a PyPTO L3 AllToAllV + grouped GEMM example.")
     parser.add_argument(
@@ -733,13 +759,17 @@ def main() -> int:
             config=run_config,
         )
         print(f"benchmark rounds={stats.rounds} warmup={stats.warmup}")
-        print(f"benchmark device_wall_us: {summarize_us(stats.device_wall_us)}")
+        device_us = task_timing_slot_per_round_us(stats, 0)
+        print(f"benchmark measured_device_us (task_slot_0): {summarize_us(device_us)}")
         host_us = stats.per_round("host")
         if host_us:
             print(f"benchmark host_round_us: {summarize_us(host_us)}")
         union_us = stats.per_round("union")
         if union_us:
             print(f"benchmark union_round_us: {summarize_us(union_us)}")
+
+        if not device_us:
+            print("benchmark note: task timing span is unavailable; fall back to host/union timing")
 
     return 0
 
