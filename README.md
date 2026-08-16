@@ -109,15 +109,15 @@ baseline (`torch-npu/`) and a raw PTO-ISA implementation:
 
 | Workload | NPUs | pypto | torch-npu | pto-isa |
 |---|---|---|---|---|
-| allgather-mm | 8 | 3930 | 4370.4 | 7209.7 |
-| allgather-mm | 4 | 4340 | 4593.2 | 6032.0 |
-| allgather-mm | 2 | 4090 | 5324.9 | 7687.4 |
-| mm-allreduce | 8 | 5000 | 5215.6 | 4700.4 |
-| mm-allreduce | 4 | 4980 | 5604.8 | 4674.9 |
-| mm-allreduce | 2 | 7450 | 8406.2 | 7323.4 |
-| mm-reducescatter | 8 | 4710 | 4689.3 | / |
-| mm-reducescatter | 4 | 4650 | 5146.7 | / |
-| mm-reducescatter | 2 | 4700 | 5071.4 | / |
+| allgather-mm | 8 | 4215.3 | 4370.4 | 7209.7 |
+| allgather-mm | 4 | 4106.6 | 4593.2 | 6032.0 |
+| allgather-mm | 2 | 3896.8 | 5324.9 | 7687.4 |
+| mm-allreduce | 8 | 5118.7 | 5215.6 | 4700.4 |
+| mm-allreduce | 4 | 5121.0 | 5604.8 | 4674.9 |
+| mm-allreduce | 2 | 7748.4 | 8406.2 | 7323.4 |
+| mm-reducescatter | 8 | 4631.4 | 4689.3 | / |
+| mm-reducescatter | 4 | 4746.1 | 5146.7 | / |
+| mm-reducescatter | 2 | 4766.3 | 5071.4 | / |
 
 PyPTO beats the `torch_npu` fused baseline in every configuration. It also
 beats `pto-isa` on `allgather-mm`, while `pto-isa` edges out PyPTO on
