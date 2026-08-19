@@ -107,17 +107,19 @@ Pipelined end-to-end latency (μs, lower is better) across NPU counts, comparing
 the PyPTO tile-overlapped kernels (`pypto-l3/`) against the `torch_npu` fused
 baseline (`torch-npu/`) and a raw PTO-ISA implementation:
 
-| Workload | NPUs | pypto | torch-npu | pto-isa |
-|---|---|---|---|---|
-| allgather-mm | 8 | 4215.3 | 4370.4 | 7209.7 |
-| allgather-mm | 4 | 4106.6 | 4593.2 | 6032.0 |
-| allgather-mm | 2 | 3896.8 | 5324.9 | 7687.4 |
-| mm-allreduce | 8 | 5118.7 | 5215.6 | 4700.4 |
-| mm-allreduce | 4 | 5121.0 | 5604.8 | 4674.9 |
-| mm-allreduce | 2 | 7748.4 | 8406.2 | 7323.4 |
-| mm-reducescatter | 8 | 4631.4 | 4689.3 | / |
-| mm-reducescatter | 4 | 4746.1 | 5146.7 | / |
-| mm-reducescatter | 2 | 4766.3 | 5071.4 | / |
+| Workload         | NPUs |      pypto |    pto-isa | torch-npu (fused) | torch-npu (sequential) |
+| ---------------- | ---: | ---------: | ---------: | ----------------: | ---------------------: |
+| allgather-mm     |    8 | **4215.3** |     7209.7 |            4370.4 |                 4725.4 |
+| allgather-mm     |    4 | **4106.6** |     6032.0 |            4593.2 |                 5682.1 |
+| allgather-mm     |    2 | **3896.8** |     7687.4 |            5324.9 |                 7292.8 |
+| mm-allreduce     |    8 |     5118.7 | **4700.4** |            5215.6 |                 5778.4 |
+| mm-allreduce     |    4 |     5121.0 | **4674.9** |            5604.8 |                 7536.5 |
+| mm-allreduce     |    2 |     7748.4 | **7323.4** |            8406.2 |                11025.6 |
+| mm-reducescatter |    8 | **4631.4** |          / |            4689.3 |                 4841.4 |
+| mm-reducescatter |    4 | **4746.1** |          / |            5146.7 |                 5865.5 |
+| mm-reducescatter |    2 | **4766.3** |          / |            5071.4 |                 7479.7 |
+
+
 
 PyPTO beats the `torch_npu` fused baseline in every configuration. It also
 beats `pto-isa` on `allgather-mm`, while `pto-isa` edges out PyPTO on
