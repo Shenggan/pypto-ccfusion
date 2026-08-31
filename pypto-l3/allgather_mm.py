@@ -434,7 +434,7 @@ def summarize_us(samples: list[float]) -> str:
 
 def task_timing_slot_per_round_us(stats, slot: int) -> list[float]:
     """Return the slowest rank's tagged device interval for each L3 round."""
-    span_name = f"simpler_run.runner_run.device_wall.task_slot_{slot}"
+    span_name = f"chip.run.runner_run.device_wall.task_slot_{slot}"
 
     def invocation_us(invocation) -> float | None:
         span = invocation.by_name().get(span_name)
@@ -484,7 +484,7 @@ def main() -> int:
         default=8,
         help="SPMD cores for gemm_from_gathered",
     )
-    parser.add_argument("--enable-l2-swimlane", action="store_true", default=False)
+    parser.add_argument("--enable-chip-swimlane", action="store_true", default=False)
     parser.add_argument("--benchmark", action="store_true", default=False)
     parser.add_argument(
         "--benchmark-rounds",
@@ -547,7 +547,7 @@ def main() -> int:
         outputs.share_memory_()
     run_config = RunConfig(
         platform=args.platform,
-        enable_l2_swimlane=args.enable_l2_swimlane,
+        enable_chip_swimlane=args.enable_chip_swimlane,
     )
     compiled(inputs, weight, outputs, config=run_config)
 
