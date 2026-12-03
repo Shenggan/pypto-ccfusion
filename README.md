@@ -92,10 +92,26 @@ python pypto-l3/alltoallv_gmm.py --platform a2a3 --device 0,1 \
     --dispatch-cores 4 --gemm-cores 24 --compact-cores 4 --benchmark
 ```
 
-Common flags: `-p/--platform {a2a3,a2a3sim,a5,a5sim}`, `-d/--device` (comma
-separated device IDs; rank count is inferred from the list length),
-`--compile-only`, `--comm-cores`, `--gemm-cores`, `--benchmark`,
-`--benchmark-rounds`, `--benchmark-warmup`.
+Common flags include `-p/--platform {a2a3,a2a3sim,a5,a5sim}`, `-d/--device`
+(comma-separated device IDs that determine the rank count), `--compile-only`,
+`--gemm-cores`, `--benchmark`, `--benchmark-rounds`, and `--benchmark-warmup`.
+
+`allgather_mm.py`, `mm_allreduce.py`, and `mm_reducescatter.py` also accept
+`--comm-cores`, `--m-tile {128,256}` (rows per GEMM output tile), and
+`--comm-chunk-rows` (rows per RDMA staging chunk). The two reduction examples
+accept `--comm-group-tiles` to send adjacent GEMM tiles in the N dimension as
+one transfer. Grouping widens each transfer's contiguous row segment beyond
+the 512 bytes of one tile. By default, each reduction stages up to 32 KiB per
+chunk, which is 8 rows for a group of 8 tiles.
+
+These defaults apply when `--platform a5` is used with exactly two device IDs.
+
+| Example            | Two-device A5 defaults                                                    |
+| ------------------ | ------------------------------------------------------------------------- |
+| `allgather_mm`     | `--m-tile 256 --gemm-cores 28 --comm-cores 4 --comm-chunk-rows 2`            |
+| `mm_allreduce`     | `--m-tile 256 --gemm-cores 28 --comm-cores 4 --comm-group-tiles 8`           |
+| `mm_reducescatter` | `--m-tile 256 --gemm-cores 24 --comm-cores 4 --comm-group-tiles 8`           |
+| `alltoallv_gmm`    | `--gemm-cores 28 --dispatch-cores 4 --compact-cores 4`                       |
 
 Each script validates the compiled kernel's output against a plain PyTorch
 reference (`torch.matmul`) before reporting max diff, and prints

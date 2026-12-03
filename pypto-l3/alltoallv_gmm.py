@@ -256,6 +256,9 @@ def make_program(
                         [expert * padded_recv_capacity + m0, n0],
                         gmm_staging,
                     )
+                    # Complete the FIX writeback before signaling compaction.
+                    # This keeps automatic synchronization for the pipelined K loop.
+                    pl.system.barrier(pipe=pl.PipeType.ALL)
                     pld.system.notify(
                         target=tile_done,
                         peer=my_rank,
@@ -613,7 +616,11 @@ def main() -> int:
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--compact-cores", type=int, default=4)
     parser.add_argument("--dispatch-cores", type=int, default=4)
-    parser.add_argument("--gemm-cores", type=int, default=8)
+    parser.add_argument(
+        "--gemm-cores",
+        type=int,
+        help="SPMD cores for the grouped GEMM (28 on two A5 devices, otherwise 8)",
+    )
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--rtol", type=float, default=5e-2)
     parser.add_argument("--atol", type=float, default=3e-2)
@@ -627,6 +634,9 @@ def main() -> int:
     world_size = len(device_ids)
     if world_size < 2:
         parser.error(f"need at least 2 devices, got {device_ids}")
+    a5_pair = args.platform == "a5" and world_size == 2
+    if args.gemm_cores is None:
+        args.gemm_cores = 28 if a5_pair else 8
     if args.gemm_cores <= 0:
         parser.error("--gemm-cores must be positive")
     if args.dispatch_cores <= 0:
@@ -758,7 +768,11 @@ def main() -> int:
             warmup=args.benchmark_warmup,
             config=run_config,
         )
-        print(f"benchmark rounds={stats.rounds} warmup={stats.warmup}")
+        print(
+            f"benchmark rounds={stats.rounds} warmup={stats.warmup} "
+            f"gemm_cores={args.gemm_cores} dispatch_cores={args.dispatch_cores} "
+            f"compact_cores={args.compact_cores}"
+        )
         device_us = task_timing_slot_per_round_us(stats, 0)
         print(f"benchmark measured_device_us (task_slot_0): {summarize_us(device_us)}")
         host_us = stats.per_round("host")

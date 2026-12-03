@@ -11,14 +11,10 @@ while matching the semantics of
 4. The local output tiles flow into an owner-based reduce-scatter + allgather
    protocol so every rank receives ``sum_i (A_i x B)``.
 
-Unlike the earlier intrinsic-based draft, this version overlaps computation and
-communication at tile granularity:
-
-- the AIC GEMM kernel emits one ``[M_TILE, N_TILE]`` partial tile at a time
-- the communication kernel waits on that tile's ready signal
-- it atomically accumulates the tile into ``owner = tile_idx % nranks``
-- once the owner has seen ``nranks`` contributions, it immediately broadcasts
-  that reduced tile back to every rank
+The AIC GEMM kernel signals each partial output tile. The communication
+kernel waits for adjacent N tiles in a group, then atomically accumulates
+the group on ``owner = group_idx % nranks``. The owner broadcasts the reduced
+group after all ranks have contributed.
 """
 
 import argparse
@@ -37,14 +33,21 @@ MAT_K = 8192
 MAT_N = 8192
 
 M_TILE = 128
-M_TILE_HALF = M_TILE // 2
 K_TILE = 256
 N_TILE = 256
 L0_K_TILE = 64
-M_TILES = MAT_M // M_TILE
 K_TILES = MAT_K // K_TILE
 N_TILES = MAT_N // N_TILE
-TOTAL_TILES = M_TILES * N_TILES
+
+# Tiles per communication step. The GEMM signals one [M_TILE, N_TILE] tile at
+# a time, but a tile's rows are only N_TILE*2 = 512 contiguous bytes, which is
+# far too small a descriptor for the RDMA engine to reach link speed. Sending
+# GROUP_TILES tiles that are adjacent in N as one transfer widens each row
+# segment to GROUP_TILES*N_TILE*2 bytes; the cost is that a group cannot start
+# moving until all of its tiles are computed.
+COMM_GROUP_TILES = 1
+# Target size of one RDMA staging chunk (two are kept in flight).
+COMM_CHUNK_BYTES = 32 * 1024
 
 # Row-major zigzag (boustrophedon) tile swizzle, ported from pto-isa's gemm_ar
 # reference kernel (SwizzleTileIndex in gemm_compute_kernel.cpp): sweep all N
@@ -52,34 +55,53 @@ TOTAL_TILES = M_TILES * N_TILES
 # that row stays resident in L1/L2 across the whole N sweep.
 ENABLE_TILE_SWIZZLE = True
 
-# Fixed software-pipeline lag (in tiles) between a comm core's RS (send this
-# tile's contribution, no wait) and its AG (wait for the full reduction, then
-# broadcast) for the SAME tile index. pypto's pld.system.wait has no
-# non-blocking poll counterpart (unlike pto-isa's TTEST, which gemm_ar's
-# reference kernel uses to adaptively interleave RS/AG work and never sit
-# idle-blocked), so this is a static approximation: instead of waiting on
-# reduce_done immediately after that tile's own RS (RS_AG_LAG=0 -- exposed to
-# the full cross-device round-trip every time) or deferring every AG to a
-# separate terminal pass (RS_AG_LAG=my_tile_count -- exposes AG's whole tail
-# outside the compute window, which measured worse end-to-end), stagger AG by
-# a small fixed lag so each wait has roughly RS_AG_LAG tiles' worth of other
-# RS sends' wall-clock time to land first, while AG stays spread across the
-# loop instead of bunched at either end. This is a heuristic, not adaptive
-# scheduling -- it assumes roughly uniform cross-rank latency and needs
-# empirical tuning; there is no profiling data behind this starting value.
+# Each communication core sends its contribution for a group, then waits for
+# that group's full reduction before broadcasting it RS_AG_LAG iterations
+# later. The intervening sends give peer contributions time to arrive.
 RS_AG_LAG = 3
 if RS_AG_LAG < 0:
     raise ValueError(f"RS_AG_LAG ({RS_AG_LAG}) must be >= 0")
 
-if MAT_M % M_TILE != 0:
-    raise ValueError(f"MAT_M={MAT_M} must be divisible by M_TILE={M_TILE}")
 if MAT_K % K_TILE != 0:
     raise ValueError(f"MAT_K={MAT_K} must be divisible by K_TILE={K_TILE}")
 if MAT_N % N_TILE != 0:
     raise ValueError(f"MAT_N={MAT_N} must be divisible by N_TILE={N_TILE}")
 
 
-def make_program(world_size: int, comm_cores: int, gemm_cores: int):
+def tile_counts(m_tile: int = M_TILE) -> tuple[int, int]:
+    """(M_TILES, TOTAL_TILES) for an output tile height of ``m_tile`` rows."""
+    if m_tile <= 0 or MAT_M % m_tile != 0:
+        raise ValueError(f"M_TILE must be positive and divide MAT_M={MAT_M}, got {m_tile}")
+    m_tiles = MAT_M // m_tile
+    return m_tiles, m_tiles * N_TILES
+
+
+def default_chunk_rows(m_tile: int, group_tiles: int) -> int:
+    """Rows per RDMA staging chunk, sized so one chunk is about 32 KiB."""
+    rows = COMM_CHUNK_BYTES // (group_tiles * N_TILE * 2)
+    return max(1, min(m_tile, rows))
+
+
+def make_program(
+    world_size: int,
+    comm_cores: int,
+    gemm_cores: int,
+    *,
+    m_tile: int = M_TILE,
+    comm_group_tiles: int = COMM_GROUP_TILES,
+    comm_chunk_rows: int | None = None,
+):
+    M_TILE = m_tile
+    GROUP_TILES = comm_group_tiles
+    if GROUP_TILES <= 0 or N_TILES % GROUP_TILES != 0:
+        raise ValueError(f"GROUP_TILES must be positive and divide N_TILES={N_TILES}, got {GROUP_TILES}")
+    _, TOTAL_TILES = tile_counts(m_tile)
+    CHUNK_ROWS = default_chunk_rows(m_tile, GROUP_TILES) if comm_chunk_rows is None else comm_chunk_rows
+    TOTAL_GROUPS = TOTAL_TILES // GROUP_TILES
+    # Precomputed: arithmetic inside a traced body becomes IR, and put's
+    # chunk_cols has to be a plain Python int.
+    GROUP_COLS = GROUP_TILES * N_TILE
+
     @pl.program
     class L3GemmAllReduce:
         @pl.function(type=pl.FunctionType.InCore)
@@ -127,31 +149,28 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
 
             l0_tiles = K_TILE // L0_K_TILE
 
-            pl.system.sync_src(set_pipe=pl.PipeType.FIX, wait_pipe=pl.PipeType.M, event_id=1)
-            pl.system.sync_src(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=0)
-            pl.system.sync_src(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=1)
-            pl.system.sync_src(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=0)
-            pl.system.sync_src(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=1)
+            # Prime the accumulator handoff and both ping-pong slots.
+            pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 1)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
 
-            # Contiguous block partitioning, ported from pto-isa's gemm_ar
-            # (GEMM_AR_BLOCK_START_TILE / GEMM_AR_BLOCK_TILE_COUNT in
-            # gemm_ar_config.h): each core gets one contiguous slice of the
-            # linear tile order instead of a round-robin stride, so consecutive
-            # tiles processed by the SAME core share the same M row (see the
-            # swizzle below) and reuse A in L1/L2. The remainder tile count is
-            # spread across the first `remainder` blocks so every block gets
-            # either floor(TOTAL_TILES/block_num) or one more.
+            # Core c takes c, c + block_num, and so on. Cores at the same loop
+            # iteration work on consecutive tiles, so those in the same M row
+            # share an A panel and reduce the L2 working set. On two A5 cards
+            # at 8192^3 FP16 with 28 cores, this reduced the median GEMM phase
+            # from 6133 us with contiguous per-core slices to 3383 us.
+            # The first `remainder` cores take one extra tile.
             base_tile_count = TOTAL_TILES // block_num
             remainder = TOTAL_TILES % block_num
             if block_idx < remainder:
                 my_tile_count = base_tile_count + 1
-                my_start_tile = block_idx * (base_tile_count + 1)
             else:
                 my_tile_count = base_tile_count
-                my_start_tile = remainder * (base_tile_count + 1) + (block_idx - remainder) * base_tile_count
 
             for local_idx in pl.range(0, my_tile_count):
-                task_idx = my_start_tile + local_idx
+                task_idx = block_idx + local_idx * block_num
                 if ENABLE_TILE_SWIZZLE:
                     # Row-major zigzag (boustrophedon), ported from gemm_ar's
                     # SwizzleTileIndex: sweep all N tiles of one M row
@@ -173,14 +192,14 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                 n0 = nb * N_TILE
                 acc = pl.create_tile([M_TILE, N_TILE], dtype=pl.FP32, target_memory=pl.Mem.Acc)
 
-                pl.system.sync_dst(set_pipe=pl.PipeType.FIX, wait_pipe=pl.PipeType.M, event_id=1)
+                pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 1)
 
                 mat_slot = 1
                 for kb in pl.range(0, K_TILES):
                     mat_slot = (mat_slot + 1) % 2
                     k0 = kb * K_TILE
 
-                    pl.system.sync_dst(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=mat_slot)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, mat_slot)
 
                     a_mat: pl.Tile[[M_TILE, K_TILE], pl.FP16, pl.MemRef("a_mat_pool", slots=2)[mat_slot], pl.Mem.Mat] = pl.load(
                         local_a,
@@ -194,15 +213,15 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                         [K_TILE, N_TILE],
                         target_memory=pl.MemorySpace.Mat,
                     )
-                    pl.system.sync_src(set_pipe=pl.PipeType.MTE2, wait_pipe=pl.PipeType.MTE1, event_id=mat_slot)
-                    pl.system.sync_dst(set_pipe=pl.PipeType.MTE2, wait_pipe=pl.PipeType.MTE1, event_id=mat_slot)
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, mat_slot)
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, mat_slot)
 
                     l0_slot = 1
                     for ko_idx in pl.range(0, l0_tiles):
                         ko = ko_idx * L0_K_TILE
                         l0_slot = (l0_slot + 1) % 2
 
-                        pl.system.sync_dst(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=l0_slot)
+                        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, l0_slot)
 
                         a_left: pl.Tile[[M_TILE, L0_K_TILE], pl.FP16, pl.MemRef("a_left_pool", slots=2)[l0_slot], pl.Mem.Left] = pl.tile.extract(
                             a_mat,
@@ -218,19 +237,19 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                             [L0_K_TILE, N_TILE],
                             target_memory=pl.Mem.Right,
                         )
-                        pl.system.sync_src(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.M, event_id=l0_slot)
-                        pl.system.sync_dst(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.M, event_id=l0_slot)
+                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, l0_slot)
+                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, l0_slot)
 
                         if kb == 0 and ko_idx == 0:
                             acc = pl.matmul(a_left, b_right)
                         else:
                             acc = pl.matmul_acc(acc, a_left, b_right)
-                        pl.system.sync_src(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=l0_slot)
+                        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, l0_slot)
 
-                    pl.system.sync_src(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=mat_slot)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, mat_slot)
 
-                pl.system.sync_src(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.FIX, event_id=0)
-                pl.system.sync_dst(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.FIX, event_id=0)
+                pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0)
+                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0)
                 # acc is FP32 (Acc/L0C) but gemm_output is FP16: this store lowers
                 # to the FixPipe TSTORE-with-cast path (Acc source, dtype
                 # mismatch is only permitted for Acc-sourced stores -- see
@@ -240,6 +259,9 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                 # ever materializing gemm_output in FP32, so the comm kernel
                 # below never needs its own fp32->fp16 cast step.
                 gemm_output = pl.store(acc, [m0, n0], gemm_output)
+                # Drain the FIX writeback before the scalar pipe publishes the tile.
+                pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 7)
+                pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 7)
                 pld.system.notify(
                     target=compute_done,
                     peer=my_rank,
@@ -247,13 +269,13 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                     value=1,
                     op=pld.NotifyOp.AtomicAdd,
                 )
-                pl.system.sync_src(set_pipe=pl.PipeType.FIX, wait_pipe=pl.PipeType.M, event_id=1)
+                pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 1)
 
-            pl.system.sync_dst(set_pipe=pl.PipeType.FIX, wait_pipe=pl.PipeType.M, event_id=1)
-            pl.system.sync_dst(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=0)
-            pl.system.sync_dst(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=1)
-            pl.system.sync_dst(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=0)
-            pl.system.sync_dst(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=1)
+            pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 1)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
 
             return gemm_output
 
@@ -273,73 +295,92 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
             block_idx = pl.tile.get_block_idx()
             block_num = pl.tile.get_block_num()
 
-            # Contiguous block partitioning -- see the matching comment in
-            # gemm_tiles. comm_cores partitions the SAME [0, TOTAL_TILES) index
-            # space independently (using its own block_idx/block_num), but must
-            # apply the identical task_idx -> (mb, nb) mapping as gemm_tiles
-            # below: compute_done/reduce_done/ag_done are indexed by task_idx
-            # alone, so this stage and the producer stage have to agree on
-            # which physical tile a given task_idx names, or this loop waits
-            # on/reduces the wrong gemm_output location.
-            base_tile_count = TOTAL_TILES // block_num
-            remainder = TOTAL_TILES % block_num
+            # Give each communication core a contiguous slice of group indices.
+            # A group uses its first task index for reduction and broadcast
+            # signals, and all its task indices for GEMM readiness.
+            #
+            # One comm step covers GROUP_TILES tiles that are adjacent in N
+            # (never crossing an M row, since GROUP_TILES divides N_TILES), so
+            # each transfer below moves rows of GROUP_TILES*N_TILE contiguous
+            # elements. With GROUP_TILES=1 a row segment is only N_TILE*2 = 512
+            # bytes, far too small a descriptor for the RDMA engine to reach
+            # link speed; widening it is what gets the link saturated, at the
+            # cost of waiting for GROUP_TILES tiles instead of one.
+            base_group_count = TOTAL_GROUPS // block_num
+            remainder = TOTAL_GROUPS % block_num
             if block_idx < remainder:
-                my_tile_count = base_tile_count + 1
-                my_start_tile = block_idx * (base_tile_count + 1)
+                my_group_count = base_group_count + 1
+                my_start_group = block_idx * (base_group_count + 1)
             else:
-                my_tile_count = base_tile_count
-                my_start_tile = remainder * (base_tile_count + 1) + (block_idx - remainder) * base_tile_count
+                my_group_count = base_group_count
+                my_start_group = remainder * (base_group_count + 1) + (block_idx - remainder) * base_group_count
 
-            # RS/AG staggered by RS_AG_LAG tiles in a single loop (see the
+            # RS/AG staggered by RS_AG_LAG groups in a single loop (see the
             # module-level comment on RS_AG_LAG): iteration i fires RS for
-            # local tile i (no wait) and, once i >= RS_AG_LAG, also does AG
-            # for local tile (i - RS_AG_LAG) (the wait + broadcast). Both tile
+            # local group i (no wait) and, once i >= RS_AG_LAG, also does AG
+            # for local group (i - RS_AG_LAG) (the wait + broadcast). Both group
             # indices need their own mb/nb/owner/m0/n0 -- they name different
-            # tiles whenever RS_AG_LAG > 0.
-            for local_idx in pl.range(0, my_tile_count + RS_AG_LAG):
-                if local_idx < my_tile_count:
-                    rs_task_idx = my_start_tile + local_idx
+            # groups whenever RS_AG_LAG > 0.
+            for local_idx in pl.range(0, my_group_count + RS_AG_LAG):
+                if local_idx < my_group_count:
+                    rs_group_idx = my_start_group + local_idx
+                    rs_task_idx = rs_group_idx * GROUP_TILES
+                    rs_mb = rs_task_idx // N_TILES
+                    rs_local_n = rs_task_idx % N_TILES
                     if ENABLE_TILE_SWIZZLE:
-                        # Row-major zigzag -- see the matching comment in gemm_tiles.
-                        rs_mb = rs_task_idx // N_TILES
-                        rs_local_n = rs_task_idx % N_TILES
+                        # Row-major zigzag -- see the matching comment in
+                        # gemm_tiles. A group's GROUP_TILES consecutive task
+                        # indices stay adjacent in N under the zigzag; on an
+                        # odd row they are simply mirrored, so the group starts
+                        # GROUP_TILES tiles before the mirrored first index.
                         rs_odd_row = (rs_mb % 2) == 1
                         if rs_odd_row:
-                            rs_nb = N_TILES - 1 - rs_local_n
+                            rs_nb = N_TILES - GROUP_TILES - rs_local_n
                         else:
                             rs_nb = rs_local_n
                     else:
-                        rs_mb = rs_task_idx // N_TILES
-                        rs_nb = rs_task_idx % N_TILES
+                        rs_nb = rs_local_n
                     rs_m0 = rs_mb * M_TILE
                     rs_n0 = rs_nb * N_TILE
-                    rs_owner = rs_task_idx % nranks
+                    # Group-granular round-robin ownership: every tile of a
+                    # group has to share one owner for the group to move as a
+                    # single transfer. Which rank owns what is free here (the
+                    # broadcast below rebuilds the full matrix everywhere), so
+                    # ownership rotates per group to keep ranks balanced.
+                    rs_owner = rs_group_idx % nranks
 
-                    pld.system.wait(
-                        signal=compute_done,
-                        offsets=[rs_task_idx, 0],
-                        expected=1,
-                        cmp=pld.WaitCmp.Ge,
-                    )
+                    # Every tile of the group has to be in gemm_output before
+                    # the group can move, so wait on each of its signal cells.
+                    for rs_tile in pl.range(0, GROUP_TILES):
+                        pld.system.wait(
+                            signal=compute_done,
+                            offsets=[rs_task_idx + rs_tile, 0],
+                            expected=1,
+                            cmp=pld.WaitCmp.Ge,
+                        )
 
                     if my_rank == rs_owner:
                         # the local atomic-add below just needs an
                         # on-chip tile. No wait here, the AG
                         # side (RS_AG_LAG iterations later) does the wait.
-                        local_tile_fp16 = pl.load(
-                            gemm_output,
-                            [rs_m0, rs_n0],
-                            [M_TILE, N_TILE],
-                        )
-                        reduced_output = pl.store(
-                            local_tile_fp16,
-                            [rs_m0, rs_n0],
-                            reduced_output,
-                            atomic=pl.AtomicType.Add,
-                        )
+                        # A whole group does not fit in UB, so the local path
+                        # stays tile-by-tile -- it never touches the link.
+                        for rs_tile in pl.range(0, GROUP_TILES):
+                            rs_tile_n0 = rs_n0 + rs_tile * N_TILE
+                            local_tile_fp16 = pl.load(
+                                gemm_output,
+                                [rs_m0, rs_tile_n0],
+                                [M_TILE, N_TILE],
+                            )
+                            reduced_output = pl.store(
+                                local_tile_fp16,
+                                [rs_m0, rs_tile_n0],
+                                reduced_output,
+                                atomic=pl.AtomicType.Add,
+                            )
                     else:
                         # Non-owner path is a pure RDMA transfer straight out of
-                        # gemm_output (this core's own already-FP16 tile at
+                        # gemm_output (this core's own already-FP16 group at
                         # [rs_m0, rs_n0]) to the remote owner's reduced_output --
                         # no on-chip load or per-core staging copy needed, since
                         # pld.tensor.put's src can address any window
@@ -350,11 +391,11 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                             src=gemm_output,
                             dst_offsets=[rs_m0, rs_n0],
                             src_offsets=[rs_m0, rs_n0],
-                            shape=[M_TILE, N_TILE],
+                            shape=[M_TILE, GROUP_COLS],
                             atomic=pld.AtomicType.Add,
-                            chunk_rows=M_TILE_HALF,
-                            chunk_cols=N_TILE,
-                            pipeline=True
+                            chunk_rows=CHUNK_ROWS,
+                            chunk_cols=GROUP_COLS,
+                            pipeline=True,
                         )
                         pld.system.notify(
                             target=reduce_done,
@@ -365,21 +406,21 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                         )
 
                 if local_idx >= RS_AG_LAG:
-                    ag_task_idx = my_start_tile + (local_idx - RS_AG_LAG)
+                    ag_group_idx = my_start_group + (local_idx - RS_AG_LAG)
+                    ag_task_idx = ag_group_idx * GROUP_TILES
+                    ag_mb = ag_task_idx // N_TILES
+                    ag_local_n = ag_task_idx % N_TILES
                     if ENABLE_TILE_SWIZZLE:
-                        ag_mb = ag_task_idx // N_TILES
-                        ag_local_n = ag_task_idx % N_TILES
                         ag_odd_row = (ag_mb % 2) == 1
                         if ag_odd_row:
-                            ag_nb = N_TILES - 1 - ag_local_n
+                            ag_nb = N_TILES - GROUP_TILES - ag_local_n
                         else:
                             ag_nb = ag_local_n
                     else:
-                        ag_mb = ag_task_idx // N_TILES
-                        ag_nb = ag_task_idx % N_TILES
+                        ag_nb = ag_local_n
                     ag_m0 = ag_mb * M_TILE
                     ag_n0 = ag_nb * N_TILE
-                    ag_owner = ag_task_idx % nranks
+                    ag_owner = ag_group_idx % nranks
 
                     if my_rank == ag_owner:
                         pld.system.wait(
@@ -397,10 +438,10 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                                     src=reduced_output,
                                     dst_offsets=[ag_m0, ag_n0],
                                     src_offsets=[ag_m0, ag_n0],
-                                    shape=[M_TILE, N_TILE],
+                                    shape=[M_TILE, GROUP_COLS],
                                     atomic=pld.AtomicType.None_,
-                                    chunk_rows=M_TILE_HALF,
-                                    chunk_cols=N_TILE,
+                                    chunk_rows=CHUNK_ROWS,
+                                    chunk_cols=GROUP_COLS,
                                     pipeline=True,
                                 )
                                 pld.system.notify(
@@ -417,12 +458,14 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                             expected=1,
                             cmp=pld.WaitCmp.Ge,
                         )
-                    tile = pl.load(
-                        reduced_output,
-                        [ag_m0, ag_n0],
-                        [M_TILE, N_TILE],
-                    )
-                    out = pl.store(tile, [ag_m0, ag_n0], out)
+                    for ag_tile in pl.range(0, GROUP_TILES):
+                        ag_tile_n0 = ag_n0 + ag_tile * N_TILE
+                        tile = pl.load(
+                            reduced_output,
+                            [ag_m0, ag_tile_n0],
+                            [M_TILE, N_TILE],
+                        )
+                        out = pl.store(tile, [ag_m0, ag_tile_n0], out)
 
             return out
 
@@ -577,6 +620,22 @@ def main() -> int:
     )
     parser.add_argument("--compile-only", action="store_true", default=False)
     parser.add_argument(
+        "--m-tile",
+        type=int,
+        choices=(128, 256),
+        help="Rows per GEMM output tile and per comm signal (256 on two A5 devices, otherwise 128)",
+    )
+    parser.add_argument(
+        "--comm-group-tiles",
+        type=int,
+        help="N-adjacent GEMM tiles sent as one transfer (8 on two A5 devices, otherwise 1)",
+    )
+    parser.add_argument(
+        "--comm-chunk-rows",
+        type=int,
+        help="Rows per RDMA staging chunk in the comm kernel (default: ~32 KiB per chunk)",
+    )
+    parser.add_argument(
         "--comm-cores",
         type=int,
         default=4,
@@ -585,8 +644,7 @@ def main() -> int:
     parser.add_argument(
         "--gemm-cores",
         type=int,
-        default=8,
-        help="SPMD cores for the local GEMM tile kernel",
+        help="SPMD cores for the local GEMM tile kernel (28 on two A5 devices, otherwise 8)",
     )
     parser.add_argument("--enable-chip-swimlane", action="store_true", default=False)
     parser.add_argument("--benchmark", action="store_true", default=False)
@@ -608,27 +666,53 @@ def main() -> int:
     world_size = len(device_ids)
     if world_size < 2:
         parser.error(f"need at least 2 devices for this example, got {device_ids}")
+    a5_pair = args.platform == "a5" and world_size == 2
+    if args.m_tile is None:
+        args.m_tile = 256 if a5_pair else M_TILE
+    if args.gemm_cores is None:
+        args.gemm_cores = 28 if a5_pair else 8
+    if args.comm_group_tiles is None:
+        args.comm_group_tiles = 8 if a5_pair else COMM_GROUP_TILES
     if args.comm_cores <= 0:
         parser.error(f"--comm-cores must be > 0, got {args.comm_cores}")
     if args.gemm_cores <= 0:
         parser.error(f"--gemm-cores must be > 0, got {args.gemm_cores}")
+    if args.comm_group_tiles <= 0 or N_TILES % args.comm_group_tiles != 0:
+        parser.error(
+            f"--comm-group-tiles must be > 0 and divide N_TILES={N_TILES}, got {args.comm_group_tiles}"
+        )
+    if args.comm_chunk_rows is None:
+        args.comm_chunk_rows = default_chunk_rows(args.m_tile, args.comm_group_tiles)
+    if args.comm_chunk_rows <= 0 or args.m_tile % args.comm_chunk_rows != 0:
+        parser.error(
+            f"--comm-chunk-rows must be > 0 and divide --m-tile={args.m_tile}, got {args.comm_chunk_rows}"
+        )
     if args.benchmark_rounds <= 0:
         parser.error(f"--benchmark-rounds must be > 0, got {args.benchmark_rounds}")
     if args.benchmark_warmup < 0:
         parser.error(f"--benchmark-warmup must be >= 0, got {args.benchmark_warmup}")
 
-    if args.comm_cores > TOTAL_TILES:
+    _, total_tiles = tile_counts(args.m_tile)
+    total_groups = total_tiles // args.comm_group_tiles
+    if args.comm_cores > total_groups:
         print(
-            f"warning: --comm-cores={args.comm_cores} > TOTAL_TILES={TOTAL_TILES}; "
+            f"warning: --comm-cores={args.comm_cores} > TOTAL_GROUPS={total_groups}; "
             "extra comm cores will be idle",
         )
-    if args.gemm_cores > TOTAL_TILES:
+    if args.gemm_cores > total_tiles:
         print(
-            f"warning: --gemm-cores={args.gemm_cores} > TOTAL_TILES={TOTAL_TILES}; "
+            f"warning: --gemm-cores={args.gemm_cores} > TOTAL_TILES={total_tiles}; "
             "extra gemm cores will be idle",
         )
 
-    program = make_program(world_size, args.comm_cores, args.gemm_cores)
+    program = make_program(
+        world_size,
+        args.comm_cores,
+        args.gemm_cores,
+        m_tile=args.m_tile,
+        comm_group_tiles=args.comm_group_tiles,
+        comm_chunk_rows=args.comm_chunk_rows,
+    )
     compiled = ir.compile(
         program,
         platform=args.platform,
@@ -679,7 +763,12 @@ def main() -> int:
             print(f"benchmark unavailable: {exc}")
             return 1
 
-        print(f"benchmark rounds={stats.rounds} warmup={stats.warmup}")
+        print(
+            f"benchmark rounds={stats.rounds} warmup={stats.warmup} "
+            f"tile={args.m_tile}x{N_TILE} gemm_cores={args.gemm_cores} "
+            f"comm_cores={args.comm_cores} comm_group_tiles={args.comm_group_tiles} "
+            f"comm_chunk_rows={args.comm_chunk_rows}"
+        )
 
         device_us = task_timing_slot_per_round_us(stats, 0)
         print(f"benchmark measured_device_us (task_slot_0): {summarize_us(device_us)}")

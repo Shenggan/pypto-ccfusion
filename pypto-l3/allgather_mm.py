@@ -36,6 +36,7 @@ M_TILE = 128
 K_TILE = 256
 N_TILE = 256
 L0_K_TILE = 64
+COMM_CHUNK_ROWS = 2
 K_TILES = MAT_K // K_TILE
 N_TILES = MAT_N // N_TILE
 
@@ -45,17 +46,25 @@ N_TILES = MAT_N // N_TILE
 # requires an integer literal, so use ``0`` directly at each submit site.
 
 
-def mat_m_local(world_size: int) -> int:
+def mat_m_local(world_size: int, m_tile: int = M_TILE) -> int:
     if MAT_M % world_size != 0:
         raise ValueError(f"MAT_M={MAT_M} must be divisible by world_size={world_size}")
     local = MAT_M // world_size
-    if local % M_TILE != 0:
-        raise ValueError(f"MAT_M_LOCAL={local} must be divisible by M_TILE={M_TILE}")
+    if local % m_tile != 0:
+        raise ValueError(f"MAT_M_LOCAL={local} must be divisible by M_TILE={m_tile}")
     return local
 
 
-def make_program(world_size: int, comm_cores: int, gemm_cores: int):
-    MAT_M_LOCAL = mat_m_local(world_size)
+def make_program(
+    world_size: int,
+    comm_cores: int,
+    gemm_cores: int,
+    *,
+    m_tile: int = M_TILE,
+    comm_chunk_rows: int = COMM_CHUNK_ROWS,
+):
+    MAT_M_LOCAL = mat_m_local(world_size, m_tile)
+    M_TILE = m_tile
     M_TILES = MAT_M_LOCAL // M_TILE
 
     @pl.program
@@ -145,7 +154,7 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                                 src_offsets=[local_row_offset, 0],
                                 shape=[M_TILE, MAT_K],
                                 atomic=pld.AtomicType.None_,
-                                chunk_rows=2,
+                                chunk_rows=comm_chunk_rows,
                                 chunk_cols=MAT_K,
                                 pipeline=True,
                             )
@@ -179,11 +188,12 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
             gemm_tasks = M_TILES * N_TILES
             l0_tiles = K_TILE // L0_K_TILE
 
-            pl.system.sync_src(set_pipe=pl.PipeType.FIX, wait_pipe=pl.PipeType.M, event_id=1)
-            pl.system.sync_src(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=0)
-            pl.system.sync_src(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=1)
-            pl.system.sync_src(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=0)
-            pl.system.sync_src(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=1)
+            # Prime the accumulator handoff and both ping-pong slots.
+            pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 1)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
 
             # local chunk GEMM first, partitioned across (chunk_idx, nb) tasks.
             for task_idx in pl.range(block_idx, gemm_tasks, block_num):
@@ -194,14 +204,14 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                 n0 = nb * N_TILE
                 acc = pl.create_tile([M_TILE, N_TILE], dtype=pl.FP32, target_memory=pl.Mem.Acc)
 
-                pl.system.sync_dst(set_pipe=pl.PipeType.FIX, wait_pipe=pl.PipeType.M, event_id=1)
+                pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 1)
 
                 mat_slot = 1
                 for kb in pl.range(0, K_TILES):
                     mat_slot = (mat_slot + 1) % 2
                     k0 = kb * K_TILE
 
-                    pl.system.sync_dst(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=mat_slot)
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, mat_slot)
 
                     ak_mat: pl.Tile[[M_TILE, K_TILE], pl.FP16, pl.MemRef("ak_mat_pool", slots=2)[mat_slot], pl.Mem.Mat] = pl.load(
                         local_a,
@@ -215,15 +225,15 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                         [K_TILE, N_TILE],
                         target_memory=pl.MemorySpace.Mat,
                     )
-                    pl.system.sync_src(set_pipe=pl.PipeType.MTE2, wait_pipe=pl.PipeType.MTE1, event_id=mat_slot)
-                    pl.system.sync_dst(set_pipe=pl.PipeType.MTE2, wait_pipe=pl.PipeType.MTE1, event_id=mat_slot)
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, mat_slot)
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, mat_slot)
 
                     l0_slot = 1
                     for ko_idx in pl.range(0, l0_tiles):
                         ko = ko_idx * L0_K_TILE
                         l0_slot = (l0_slot + 1) % 2
 
-                        pl.system.sync_dst(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=l0_slot)
+                        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, l0_slot)
 
                         ak_left: pl.Tile[[M_TILE, L0_K_TILE], pl.FP16, pl.MemRef("ak_left_pool", slots=2)[l0_slot], pl.Mem.Left] = pl.tile.extract(
                             ak_mat,
@@ -239,21 +249,21 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                             [L0_K_TILE, N_TILE],
                             target_memory=pl.Mem.Right,
                         )
-                        pl.system.sync_src(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.M, event_id=l0_slot)
-                        pl.system.sync_dst(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.M, event_id=l0_slot)
+                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, l0_slot)
+                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, l0_slot)
 
                         if kb == 0 and ko_idx == 0:
                             acc = pl.matmul(ak_left, wk_right)
                         else:
                             acc = pl.matmul_acc(acc, ak_left, wk_right)
-                        pl.system.sync_src(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=l0_slot)
+                        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, l0_slot)
 
-                    pl.system.sync_src(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=mat_slot)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, mat_slot)
 
-                pl.system.sync_src(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.FIX, event_id=0)
-                pl.system.sync_dst(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.FIX, event_id=0)
+                pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0)
+                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0)
                 out = pl.store(acc, [global_row_offset, n0], out)
-                pl.system.sync_src(set_pipe=pl.PipeType.FIX, wait_pipe=pl.PipeType.M, event_id=1)
+                pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 1)
 
             # remote chunk GEMMs: wait on the M-only signal cell, then compute the
             # assigned remote (chunk_idx, nb) tile.
@@ -275,14 +285,14 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
 
                         acc = pl.create_tile([M_TILE, N_TILE], dtype=pl.FP32, target_memory=pl.Mem.Acc)
 
-                        pl.system.sync_dst(set_pipe=pl.PipeType.FIX, wait_pipe=pl.PipeType.M, event_id=1)
+                        pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 1)
 
                         mat_slot = 1
                         for kb in pl.range(0, K_TILES):
                             mat_slot = (mat_slot + 1) % 2
                             k0 = kb * K_TILE
 
-                            pl.system.sync_dst(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=mat_slot)
+                            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, mat_slot)
 
                             ak_mat: pl.Tile[[M_TILE, K_TILE], pl.FP16, pl.MemRef("ak_mat_pool", slots=2)[mat_slot], pl.Mem.Mat] = pl.load(
                                 gathered,
@@ -296,15 +306,15 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                                 [K_TILE, N_TILE],
                                 target_memory=pl.MemorySpace.Mat,
                             )
-                            pl.system.sync_src(set_pipe=pl.PipeType.MTE2, wait_pipe=pl.PipeType.MTE1, event_id=mat_slot)
-                            pl.system.sync_dst(set_pipe=pl.PipeType.MTE2, wait_pipe=pl.PipeType.MTE1, event_id=mat_slot)
+                            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, mat_slot)
+                            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, mat_slot)
 
                             l0_slot = 1
                             for ko_idx in pl.range(0, l0_tiles):
                                 ko = ko_idx * L0_K_TILE
                                 l0_slot = (l0_slot + 1) % 2
 
-                                pl.system.sync_dst(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=l0_slot)
+                                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, l0_slot)
 
                                 ak_left: pl.Tile[[M_TILE, L0_K_TILE], pl.FP16, pl.MemRef("ak_left_pool", slots=2)[l0_slot], pl.Mem.Left] = pl.tile.extract(
                                     ak_mat,
@@ -320,27 +330,27 @@ def make_program(world_size: int, comm_cores: int, gemm_cores: int):
                                     [L0_K_TILE, N_TILE],
                                     target_memory=pl.Mem.Right,
                                 )
-                                pl.system.sync_src(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.M, event_id=l0_slot)
-                                pl.system.sync_dst(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.M, event_id=l0_slot)
+                                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, l0_slot)
+                                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, l0_slot)
 
                                 if kb == 0 and ko_idx == 0:
                                     acc = pl.matmul(ak_left, wk_right)
                                 else:
                                     acc = pl.matmul_acc(acc, ak_left, wk_right)
-                                pl.system.sync_src(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=l0_slot)
+                                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, l0_slot)
 
-                            pl.system.sync_src(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=mat_slot)
+                            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, mat_slot)
 
-                        pl.system.sync_src(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.FIX, event_id=0)
-                        pl.system.sync_dst(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.FIX, event_id=0)
+                        pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0)
+                        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0)
                         out = pl.store(acc, [remote_global_row_offset, n0], out)
-                        pl.system.sync_src(set_pipe=pl.PipeType.FIX, wait_pipe=pl.PipeType.M, event_id=1)
+                        pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 1)
 
-            pl.system.sync_dst(set_pipe=pl.PipeType.FIX, wait_pipe=pl.PipeType.M, event_id=1)
-            pl.system.sync_dst(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=0)
-            pl.system.sync_dst(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.MTE2, event_id=1)
-            pl.system.sync_dst(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=0)
-            pl.system.sync_dst(set_pipe=pl.PipeType.M, wait_pipe=pl.PipeType.MTE1, event_id=1)
+            pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 1)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
 
             return out
 
@@ -473,6 +483,18 @@ def main() -> int:
     )
     parser.add_argument("--compile-only", action="store_true", default=False)
     parser.add_argument(
+        "--m-tile",
+        type=int,
+        choices=(128, 256),
+        help="Rows per GEMM output tile and communication signal (256 on two A5 devices, otherwise 128)",
+    )
+    parser.add_argument(
+        "--comm-chunk-rows",
+        type=int,
+        default=COMM_CHUNK_ROWS,
+        help="Full-width rows in each of the two communication UB staging buffers",
+    )
+    parser.add_argument(
         "--comm-cores",
         type=int,
         default=4,
@@ -481,8 +503,7 @@ def main() -> int:
     parser.add_argument(
         "--gemm-cores",
         type=int,
-        default=8,
-        help="SPMD cores for gemm_from_gathered",
+        help="SPMD cores for gemm_from_gathered (28 on two A5 devices, otherwise 8)",
     )
     parser.add_argument("--enable-chip-swimlane", action="store_true", default=False)
     parser.add_argument("--benchmark", action="store_true", default=False)
@@ -504,8 +525,15 @@ def main() -> int:
     world_size = len(device_ids)
     if world_size < 2:
         parser.error(f"need at least 2 devices for this example, got {device_ids}")
+    a5_pair = args.platform == "a5" and world_size == 2
+    if args.m_tile is None:
+        args.m_tile = 256 if a5_pair else M_TILE
+    if args.gemm_cores is None:
+        args.gemm_cores = 28 if a5_pair else 8
     if args.comm_cores <= 0:
         parser.error(f"--comm-cores must be > 0, got {args.comm_cores}")
+    if args.comm_chunk_rows <= 0:
+        parser.error(f"--comm-chunk-rows must be > 0, got {args.comm_chunk_rows}")
     if args.gemm_cores <= 0:
         parser.error(f"--gemm-cores must be > 0, got {args.gemm_cores}")
     if args.benchmark_rounds <= 0:
@@ -513,7 +541,7 @@ def main() -> int:
     if args.benchmark_warmup < 0:
         parser.error(f"--benchmark-warmup must be >= 0, got {args.benchmark_warmup}")
 
-    m_tiles = mat_m_local(world_size) // M_TILE
+    m_tiles = mat_m_local(world_size, args.m_tile) // args.m_tile
     if args.comm_cores > m_tiles:
         print(
             f"warning: --comm-cores={args.comm_cores} > M_TILES={m_tiles}; "
@@ -526,7 +554,13 @@ def main() -> int:
             "extra gemm cores will be idle",
         )
 
-    program = make_program(world_size, args.comm_cores, args.gemm_cores)
+    program = make_program(
+        world_size,
+        args.comm_cores,
+        args.gemm_cores,
+        m_tile=args.m_tile,
+        comm_chunk_rows=args.comm_chunk_rows,
+    )
     compiled = ir.compile(
         program,
         platform=args.platform,
@@ -580,7 +614,9 @@ def main() -> int:
             return 1
 
         print(
-            f"benchmark rounds={stats.rounds} warmup={stats.warmup}"
+            f"benchmark rounds={stats.rounds} warmup={stats.warmup} "
+            f"tile={args.m_tile}x{N_TILE} gemm_cores={args.gemm_cores} "
+            f"comm_cores={args.comm_cores} comm_chunk_rows={args.comm_chunk_rows}"
         )
 
         device_us = task_timing_slot_per_round_us(stats, 0)
